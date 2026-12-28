@@ -14,28 +14,43 @@ function numberfile(path) {
  let value = readfile(path);
  return value != null && match(trim(value), /^-?[0-9]+$/) ? +trim(value) : null;
 }
-function temperature(mono) {
- if (sensor_scan == null || mono - sensor_scan >= 30000) {
-  let candidates = [];
-  for (let path in (glob('/sys/class/thermal/thermal_zone*/temp') || [])) {
-   push(candidates, { id:path, label:trim(readfile(replace(path, /temp$/, 'type')) || '') });
-  }
-  for (let path in (glob('/sys/class/hwmon/hwmon*/temp*_input') || [])) {
-   let name = trim(readfile(replace(path, /temp[0-9]+_input$/, 'name')) || '');
-   let label = trim(readfile(replace(path, /_input$/, '_label')) || '');
-   push(candidates, { id:path, label:name+' '+label });
-  }
-  sensor = null;
-  for (let candidate in candidates) {
-   let value = numberfile(candidate.id);
-   if (value == null || value < -40000 || value > 150000) continue;
-   candidate.rank = match(candidate.label, /cpu|package|coretemp|k10temp|k8temp|tctl|tdie/i) ? 0 : match(candidate.label, /soc|tsens/i) ? 1 : 2;
-   if (!sensor || candidate.rank < sensor.rank || (candidate.rank == sensor.rank && candidate.id < sensor.id)) sensor = candidate;
-  }
-  sensor_scan = mono;
+function temperatureRank(name) {
+ // 只接受明确的处理器或 SoC 来源, 避免把网卡和磁盘的温度当成系统温度.
+ if (match(name, /^(coretemp|k10temp|k8temp|x86_pkg_temp|tctl|tdie|package id [0-9]+)$/i)) return 0;
+ if (match(name, /^cpu[0-9]*([_-](big|little))?([ _-]?(thermal|temp|temperature|package|die))?$/i)) return 0;
+ if (match(name, /^soc[0-9]*([ _-]?(thermal|temp|temperature))?$/i)) return 1;
+ return null;
+}
+function readSensor(path) {
+ let rank;
+ if (match(path, /\/temp$/)) {
+  rank = temperatureRank(trim(readfile(replace(path, /temp$/, 'type')) || ''));
+ } else {
+  let name = trim(readfile(replace(path, /temp[0-9]+_input$/, 'name')) || '');
+  rank = temperatureRank(name) ?? temperatureRank(trim(readfile(replace(path, /_input$/, '_label')) || ''));
  }
- let value = sensor ? numberfile(sensor.id) : null;
- return value != null && value >= -40000 && value <= 150000 ? value / 1000.0 : null;
+ if (rank == null) return null;
+ let value = numberfile(path);
+ if (value == null || value < -40000 || value > 150000) return null;
+ return { id:path, rank, value:value / 1000.0 };
+}
+function temperature(mono) {
+ if (sensor_scan != null && mono - sensor_scan < 30000) {
+  if (!sensor) return null;
+  // 设备重新注册后可能复用 hwmon 编号, 缓存的路径也要核对来源.
+  sensor = readSensor(sensor.id);
+  if (sensor) return sensor.value;
+ }
+ let paths = [ ...(glob('/sys/class/thermal/thermal_zone*/temp') || []),
+               ...(glob('/sys/class/hwmon/hwmon*/temp*_input') || []) ];
+ sensor = null;
+ for (let path in paths) {
+  let candidate = readSensor(path);
+  if (!candidate) continue;
+  if (!sensor || candidate.rank < sensor.rank || (candidate.rank == sensor.rank && candidate.id < sensor.id)) sensor = candidate;
+ }
+ sensor_scan = mono;
+ return sensor ? sensor.value : null;
 }
 function collectVitals(mono, stamp) {
  let sample = { t:stamp, mono, cpu:null, mem:null, connections:numberfile('/proc/sys/net/netfilter/nf_conntrack_count'),
